@@ -3,11 +3,12 @@ import calendar
 import tkinter as tk
 from datetime import date
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from planner.models import PRIORITIES, StudyTask
 from planner.service import (
-    DAILY_LIMIT_HOURS,
+    MAX_DAILY_LIMIT,
+    MIN_DAILY_LIMIT,
     PRIORITY_FILTERS,
     REMINDER_DAYS,
     STATUS_FILTERS,
@@ -28,6 +29,7 @@ COLOR_SELECTED = "#cfe3ff"
 COLOR_TODAY_BORDER = "#2f6fdb"
 COLOR_FRAME = "#f0f0f0"
 COLOR_RED = "#c00000"
+UPDATE_INTERVAL_MS = 30000  # автообновление каждые 30 секунд
 
 
 class TaskDialog(tk.Toplevel):
@@ -56,6 +58,10 @@ class TaskDialog(tk.Toplevel):
         )
         self.completed_var = tk.BooleanVar(
             value=task.completed if task else False
+        )
+        self.start_var = tk.StringVar(value=task.start_date if task else "")
+        self.actual_var = tk.StringVar(
+            value=f"{task.actual_hours:g}" if task else "0"
         )
 
         frame = ttk.Frame(self, padding=15)
@@ -95,6 +101,18 @@ class TaskDialog(tk.Toplevel):
             textvariable=self.hours_var,
         ).pack(fill="x", pady=(0, 8))
 
+        ttk.Label(
+            frame,
+            text="Начать работу с (необязательно, ГГГГ-ММ-ДД):",
+        ).pack(anchor="w")
+        ttk.Entry(frame, textvariable=self.start_var).pack(fill="x", pady=(0, 8))
+
+        ttk.Label(frame, text="Фактически затрачено, ч:").pack(anchor="w")
+        ttk.Spinbox(
+            frame, from_=0, to=1000, increment=0.5,
+            textvariable=self.actual_var,
+        ).pack(fill="x", pady=(0, 8))
+
         ttk.Checkbutton(
             frame, text="Задание выполнено", variable=self.completed_var
         ).pack(anchor="w", pady=4)
@@ -110,10 +128,12 @@ class TaskDialog(tk.Toplevel):
     def save(self):
         try:
             hours = float(self.hours_var.get().replace(",", "."))
+            spent = float(self.actual_var.get().replace(",", ".") or 0)
         except ValueError:
             messagebox.showerror(
                 "Ошибка ввода",
-                "Время выполнения должно быть числом (например, 1.5).",
+                "Время выполнения и затраченное время должны быть числами "
+                "(например, 1.5).",
                 parent=self,
             )
             return
@@ -126,6 +146,8 @@ class TaskDialog(tk.Toplevel):
             priority=self.priority_var.get(),
             estimated_hours=hours,
             completed=self.completed_var.get(),
+            start_date=self.start_var.get().strip(),
+            actual_hours=spent,
         )
         try:
             task.validate()
@@ -143,7 +165,7 @@ class SubjectsDialog(tk.Toplevel):
         super().__init__(parent)
         self.planner = planner
         self.title("Учебные предметы")
-        self.geometry("360x390")
+        self.geometry("360x430")
         self.resizable(False, False)
         self.transient(parent)
         self.name_var = tk.StringVar()
@@ -168,6 +190,9 @@ class SubjectsDialog(tk.Toplevel):
         ttk.Button(
             buttons, text="Удалить выбранный", command=self.delete_subject
         ).pack(side="left", expand=True, fill="x", padx=(3, 0))
+        ttk.Button(
+            frame, text="Переименовать выбранный", command=self.rename_subject
+        ).pack(fill="x", pady=(6, 0))
         ttk.Button(frame, text="Закрыть", command=self.destroy).pack(
             fill="x", pady=(8, 0)
         )
@@ -191,6 +216,28 @@ class SubjectsDialog(tk.Toplevel):
         self.name_var.set("")
         self.refresh()
 
+    def rename_subject(self):
+        selection = self.listbox.curselection()
+        if not selection:
+            messagebox.showwarning(
+                "Выбор предмета", "Сначала выберите предмет в списке.",
+                parent=self,
+            )
+            return
+        old_name = self.listbox.get(selection[0])
+        new_name = simpledialog.askstring(
+            "Переименование", f"Новое название предмета «{old_name}»:",
+            initialvalue=old_name, parent=self,
+        )
+        if new_name is None:
+            return
+        try:
+            self.planner.rename_subject(old_name, new_name)
+        except (ValueError, StorageError) as error:
+            messagebox.showerror("Ошибка", str(error), parent=self)
+            return
+        self.refresh()
+
     def delete_subject(self):
         selection = self.listbox.curselection()
         if not selection:
@@ -207,6 +254,181 @@ class SubjectsDialog(tk.Toplevel):
         try:
             self.planner.delete_subject(name)
         except (ValueError, StorageError) as error:
+            messagebox.showerror("Ошибка", str(error), parent=self)
+            return
+        self.refresh()
+
+
+class SettingsDialog(tk.Toplevel):
+    """Окно настройки максимальной учебной нагрузки на день."""
+
+    def __init__(self, parent, planner):
+        super().__init__(parent)
+        self.planner = planner
+        self.title("Настройки")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.limit_var = tk.StringVar(value=f"{planner.daily_limit:g}")
+
+        frame = ttk.Frame(self, padding=15)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=f"Максимальная нагрузка на день, ч "
+                 f"({MIN_DAILY_LIMIT:g}–{MAX_DAILY_LIMIT:g}):",
+        ).pack(anchor="w")
+        ttk.Spinbox(
+            frame, from_=MIN_DAILY_LIMIT, to=MAX_DAILY_LIMIT, increment=0.5,
+            textvariable=self.limit_var,
+        ).pack(fill="x", pady=(4, 12))
+        ttk.Button(frame, text="Сохранить", command=self.save).pack(fill="x")
+        ttk.Button(frame, text="Отмена", command=self.destroy).pack(
+            fill="x", pady=(6, 0)
+        )
+        self.wait_visibility()
+        self.grab_set()
+
+    def save(self):
+        try:
+            limit = float(self.limit_var.get().replace(",", "."))
+            self.planner.set_daily_limit(limit)
+        except (ValueError, StorageError) as error:
+            text = str(error)
+            if text.startswith("could not convert"):
+                text = "Введите число, например 6 или 4,5."
+            messagebox.showerror("Ошибка", text, parent=self)
+            return
+        self.destroy()
+
+
+class StatsDialog(tk.Toplevel):
+    """Статистика по предметам: таблица и диаграмма выполнения."""
+
+    def __init__(self, parent, planner):
+        super().__init__(parent)
+        self.title("Статистика по предметам")
+        self.geometry("720x520")
+        self.transient(parent)
+        rows = planner.subject_statistics()
+
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+        columns = ("subject", "total", "done", "percent", "left", "spent", "overdue")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=7)
+        heads = {
+            "subject": ("Предмет", 170), "total": ("Заданий", 70),
+            "done": ("Выполнено", 85), "percent": ("%", 50),
+            "left": ("Осталось, ч", 90), "spent": ("Затрачено, ч", 95),
+            "overdue": ("Просрочено", 85),
+        }
+        for key, (text, width) in heads.items():
+            tree.heading(key, text=text)
+            tree.column(key, width=width, anchor="w" if key == "subject" else "center")
+        for row in rows:
+            tree.insert("", "end", values=(
+                row["subject"], row["total"], row["completed"],
+                f"{row['percent']}%", f"{row['remaining_hours']:g}",
+                f"{row['spent_hours']:g}", row["overdue"],
+            ))
+        tree.pack(fill="x")
+
+        ttk.Label(
+            frame, text="Диаграмма: процент выполненных заданий по предметам",
+            font=("Arial", 11, "bold"),
+        ).pack(anchor="w", pady=(12, 4))
+        canvas = tk.Canvas(frame, height=240, bg="white", highlightthickness=1)
+        canvas.pack(fill="both", expand=True)
+        self.draw_chart(canvas, rows)
+        ttk.Button(frame, text="Закрыть", command=self.destroy).pack(
+            anchor="e", pady=(8, 0)
+        )
+
+    @staticmethod
+    def draw_chart(canvas, rows):
+        if not rows:
+            canvas.create_text(20, 20, anchor="nw", text="Нет предметов.")
+            return
+        left, bottom, top, height_max = 50, 200, 20, 180
+        canvas.create_line(left, top, left, bottom, fill="#555555")
+        canvas.create_line(left, bottom, 690, bottom, fill="#555555")
+        for mark in (0, 50, 100):
+            y = bottom - height_max * mark / 100
+            canvas.create_text(left - 6, y, anchor="e", text=f"{mark}%")
+            canvas.create_line(left, y, 690, y, fill="#e0e0e0")
+        step = min(110, 620 // len(rows))
+        for index, row in enumerate(rows):
+            x = left + 20 + index * step
+            bar_top = bottom - height_max * row["percent"] / 100
+            canvas.create_rectangle(x, bar_top, x + step - 30, bottom,
+                                    fill="#4f81bd", outline="")
+            canvas.create_text(x + (step - 30) / 2, bar_top - 8,
+                               text=f"{row['percent']}%")
+            name = row["subject"]
+            if len(name) > 12:
+                name = name[:11] + "…"
+            canvas.create_text(x + (step - 30) / 2, bottom + 12, text=name)
+
+
+class TrashDialog(tk.Toplevel):
+    """Корзина: восстановление удалённых заданий."""
+
+    def __init__(self, parent, planner):
+        super().__init__(parent)
+        self.planner = planner
+        self.title("Корзина")
+        self.geometry("460x360")
+        self.transient(parent)
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Удалённые задания:").pack(anchor="w")
+        self.listbox = tk.Listbox(frame, height=10, exportselection=False)
+        self.listbox.pack(fill="both", expand=True, pady=(0, 8))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Восстановить", command=self.restore).pack(
+            side="left", expand=True, fill="x", padx=(0, 3)
+        )
+        ttk.Button(buttons, text="Очистить корзину", command=self.purge).pack(
+            side="left", expand=True, fill="x", padx=(3, 0)
+        )
+        ttk.Button(frame, text="Закрыть", command=self.destroy).pack(
+            fill="x", pady=(8, 0)
+        )
+        self.refresh()
+
+    def refresh(self):
+        self.listbox.delete(0, "end")
+        for task in self.planner.trash:
+            self.listbox.insert(
+                "end", f"{task.title} — {task.subject}, срок {task.due_date}"
+            )
+
+    def restore(self):
+        selection = self.listbox.curselection()
+        if not selection:
+            messagebox.showwarning(
+                "Выбор задания", "Сначала выберите задание.", parent=self
+            )
+            return
+        task = self.planner.trash[selection[0]]
+        try:
+            self.planner.restore_task(task.task_id)
+        except (ValueError, StorageError) as error:
+            messagebox.showerror("Ошибка", str(error), parent=self)
+            return
+        self.refresh()
+
+    def purge(self):
+        if not self.planner.trash:
+            return
+        if not messagebox.askyesno(
+            "Подтверждение", "Удалить все задания из корзины навсегда?",
+            parent=self,
+        ):
+            return
+        try:
+            self.planner.purge_trash()
+        except StorageError as error:
             messagebox.showerror("Ошибка", str(error), parent=self)
             return
         self.refresh()
@@ -263,6 +485,11 @@ class CalendarView(ttk.Frame):
         self.details_label.pack(anchor="w", pady=(0, 4))
         self.day_list = tk.Listbox(self, height=6)
         self.day_list.pack(fill="both", expand=True)
+        self.refresh()
+
+    def go_to_today(self):
+        today = self.planner.today()
+        self.year, self.month, self.selected = today.year, today.month, today
         self.refresh()
 
     def prev_month(self):
@@ -329,16 +556,22 @@ class CalendarView(ttk.Frame):
             f"{day.strftime('%d.%m.%Y')}: нагрузка на день — {day_hours:g} ч, "
             f"на неделю — {week_hours:g} ч"
         )
-        if day_hours > DAILY_LIMIT_HOURS:
-            text += f" (больше рекомендуемых {DAILY_LIMIT_HOURS:g} ч в день)"
+        limit = self.planner.daily_limit
+        if day_hours > limit:
+            text += f" (больше заданного предела {limit:g} ч в день)"
         self.details_label.config(text=text)
         self.day_list.delete(0, "end")
-        for index, task in enumerate(self.planner.tasks_on(day)):
-            mark = " [выполнено]" if task.completed else ""
+        for index, task in enumerate(self.planner.active_tasks_on(day)):
+            if task.completed:
+                mark = " [выполнено]"
+            elif task.due_day() == day:
+                mark = " [срок сегодня]" if day == self.planner.today() else " [срок]"
+            else:
+                mark = ""
             self.day_list.insert(
                 "end",
                 f"{task.title} — {task.subject}, {task.priority}, "
-                f"{task.estimated_hours:g} ч{mark}",
+                f"{task.share_per_day():g} ч/день из {task.estimated_hours:g} ч{mark}",
             )
             if self.planner.is_overdue(task):
                 self.day_list.itemconfig(index, foreground=COLOR_RED)
@@ -361,10 +594,12 @@ class StudyPlannerApp:
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Все")
         self.priority_var = tk.StringVar(value="Все")
+        self.last_day = self.planner.today()
         self.build_interface()
         self.refresh_all()
+        self.root.bind("<FocusIn>", self.on_focus)
         self.root.after(300, self.show_startup_messages)
-        self.root.after(60000, self.periodic_update)
+        self.root.after(UPDATE_INTERVAL_MS, self.periodic_update)
 
     # ---------- построение интерфейса ----------
     def build_interface(self):
@@ -381,15 +616,26 @@ class StudyPlannerApp:
         ).pack(pady=(0, 8))
 
         controls = ttk.Frame(tasks_tab)
-        controls.pack(fill="x", pady=4)
+        controls.pack(fill="x", pady=(4, 0))
         for text, command in (
             ("Добавить задание", self.add_task),
             ("Изменить", self.edit_task),
             ("Удалить", self.delete_task),
             ("Выполнено / отменить", self.toggle_task),
-            ("Предметы", self.manage_subjects),
         ):
             ttk.Button(controls, text=text, command=command).pack(
+                side="left", padx=3
+            )
+        extra = ttk.Frame(tasks_tab)
+        extra.pack(fill="x", pady=(4, 0))
+        for text, command in (
+            ("Предметы", self.manage_subjects),
+            ("Статистика", self.show_statistics),
+            ("Корзина", self.show_trash),
+            ("Экспорт в CSV (Excel)", self.export_csv),
+            ("Настройки", self.show_settings),
+        ):
+            ttk.Button(extra, text=text, command=command).pack(
                 side="left", padx=3
             )
 
@@ -429,15 +675,15 @@ class StudyPlannerApp:
 
         table_frame = ttk.Frame(tasks_tab)
         table_frame.pack(fill="both", expand=True)
-        columns = ("id", "title", "subject", "date", "priority", "hours", "status")
+        columns = ("id", "title", "subject", "date", "priority", "hours", "spent", "status")
         self.tree = ttk.Treeview(
             table_frame, columns=columns, show="headings", selectmode="browse"
         )
         headings = {
             "id": ("№", 45), "title": ("Задание", 290),
             "subject": ("Предмет", 150), "date": ("Срок", 105),
-            "priority": ("Приоритет", 95), "hours": ("Время, ч", 80),
-            "status": ("Статус", 120),
+            "priority": ("Приоритет", 95), "hours": ("План, ч", 70),
+            "spent": ("Факт, ч", 70), "status": ("Статус", 120),
         }
         for key, (text, width) in headings.items():
             self.tree.heading(key, text=text)
@@ -467,6 +713,8 @@ class StudyPlannerApp:
 
         self.workload_label = ttk.Label(tasks_tab, text="", font=("Arial", 11))
         self.workload_label.pack(anchor="w", pady=(6, 0))
+        self.debt_label = ttk.Label(tasks_tab, text="", font=("Arial", 11))
+        self.debt_label.pack(anchor="w", pady=(2, 0))
 
     # ---------- обновление данных на экране ----------
     def refresh_all(self):
@@ -495,7 +743,8 @@ class StudyPlannerApp:
                 "", "end", iid=str(task.task_id), tags=tags,
                 values=(
                     task.task_id, task.title, task.subject, task.due_date,
-                    task.priority, f"{task.estimated_hours:g}", status,
+                    task.priority, f"{task.estimated_hours:g}",
+                    f"{task.actual_hours:g}", status,
                 ),
             )
         self.update_summary()
@@ -514,12 +763,22 @@ class StudyPlannerApp:
         today = planner.today()
         day_hours = planner.day_workload(today)
         week_hours = planner.week_workload(today)
+        debt_hours = planner.overdue_hours()
+        debt_count = stats["overdue"]
         self.workload_label.config(
             text=(
-                f"Учебная нагрузка: сегодня — {day_hours:g} ч, "
-                f"на текущую неделю — {week_hours:g} ч"
+                f"Учебная нагрузка: сегодня — {day_hours:.1f} ч "
+                f"(предел {planner.daily_limit:g} ч), "
+                f"на текущую неделю — {week_hours:.1f} ч"
             ),
-            foreground=COLOR_RED if day_hours > DAILY_LIMIT_HOURS else "black",
+            foreground=COLOR_RED if day_hours > planner.daily_limit else "black",
+        )
+        self.debt_label.config(
+            text=(
+                f"Задолженность по просроченным заданиям: {debt_hours:.1f} ч "
+                f"({debt_count} зад.)"
+            ),
+            foreground=COLOR_RED if debt_count else "black",
         )
         self.reminder_label.config(text=self.reminder_summary())
 
@@ -537,22 +796,53 @@ class StudyPlannerApp:
     def show_startup_messages(self):
         if self.planner.load_warning:
             messagebox.showwarning("Файл данных", self.planner.load_warning)
+        self.show_reminders()
+
+    def show_reminders(self):
+        """Окно напоминаний о заданиях с приближающимся сроком."""
         reminders = self.planner.get_reminders()
-        if reminders:
-            today = self.planner.today()
-            lines = [
-                f"• {t.title} ({t.subject}) — срок {t.due_date}, "
-                f"осталось дней: {t.days_left(today)}"
-                for t in reminders
-            ]
-            messagebox.showinfo(
-                "Напоминание о сроках",
-                "Приближаются сроки заданий:\n\n" + "\n".join(lines),
-            )
+        if not reminders:
+            return
+        today = self.planner.today()
+        lines = [
+            f"• {t.title} ({t.subject}) — срок {t.due_date}, "
+            f"осталось дней: {t.days_left(today)}"
+            for t in reminders
+        ]
+        messagebox.showinfo(
+            "Напоминание о сроках",
+            "Приближаются сроки заданий:\n\n" + "\n".join(lines),
+        )
+
+    def sync_with_file(self):
+        """Подхватывает изменения, сделанные другой копией программы."""
+        try:
+            changed = self.planner.reload_if_changed()
+        except StorageError as error:
+            messagebox.showerror("Ошибка", str(error))
+            return False
+        if changed:
+            self.refresh_all()
+            if self.planner.load_warning:
+                messagebox.showwarning("Файл данных", self.planner.load_warning)
+        return changed
+
+    def on_focus(self, event):
+        if event.widget is self.root:
+            self.sync_with_file()
 
     def periodic_update(self):
+        """Раз в 30 секунд: обновить данные, статусы и напоминания."""
+        self.sync_with_file()
+        today = self.planner.today()
+        new_day = today != self.last_day
+        if new_day:  # наступили новые сутки, программа не перезапускалась
+            self.last_day = today
+            self.calendar_view.go_to_today()
         self.refresh_all()
-        self.root.after(60000, self.periodic_update)
+        if new_day:
+            self.show_reminders()
+        self.root.after(UPDATE_INTERVAL_MS, self.periodic_update)
 
     def reset_filters(self):
         self.search_var.set("")
@@ -609,7 +899,11 @@ class StudyPlannerApp:
         task = self.selected_task()
         if task is None:
             return
-        if messagebox.askyesno("Подтверждение", f"Удалить задание «{task.title}»?"):
+        if messagebox.askyesno(
+            "Подтверждение",
+            f"Удалить задание «{task.title}»? Его можно будет восстановить "
+            "из корзины.",
+        ):
             self.run_action(self.planner.delete_task, task.task_id)
 
     def toggle_task(self):
@@ -621,6 +915,33 @@ class StudyPlannerApp:
         dialog = SubjectsDialog(self.root, self.planner)
         self.root.wait_window(dialog)
         self.refresh_all()
+
+    def show_statistics(self):
+        StatsDialog(self.root, self.planner)
+
+    def show_trash(self):
+        dialog = TrashDialog(self.root, self.planner)
+        self.root.wait_window(dialog)
+        self.refresh_all()
+
+    def show_settings(self):
+        dialog = SettingsDialog(self.root, self.planner)
+        self.root.wait_window(dialog)
+        self.refresh_all()
+
+    def export_csv(self):
+        path = filedialog.asksaveasfilename(
+            title="Экспорт заданий", defaultextension=".csv",
+            initialfile="задания.csv", filetypes=[("CSV (Excel)", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            self.planner.export_csv(path)
+        except StorageError as error:
+            messagebox.showerror("Ошибка", str(error))
+            return
+        messagebox.showinfo("Экспорт", f"Задания сохранены в файл:\n{path}")
 
     def run(self):
         self.root.mainloop()
