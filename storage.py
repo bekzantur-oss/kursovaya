@@ -2,6 +2,8 @@
 import json
 import os
 import shutil
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -12,29 +14,96 @@ class StorageError(Exception):
 
 def empty_data():
     """Возвращает пустую структуру данных."""
-    return {"subjects": [], "tasks": []}
+    return {"subjects": [], "tasks": [], "trash": [], "settings": {}}
 
 
 class JsonStorage:
     """Чтение и запись данных планировщика в формате JSON.
 
-    Запись выполняется через временный файл; перед заменой основного файла
-    создаётся резервная копия. Повреждённый файл не затирается: его копия
-    сохраняется рядом, а данные восстанавливаются из резервной копии.
+    * запись выполняется через временный файл и атомарную замену;
+    * перед заменой создаются две резервные копии (.bak и .bak2);
+    * повреждённые файлы не удаляются: их копии сохраняются рядом;
+    * блокировка (.lock) не даёт двум запущенным копиям программы
+      одновременно изменять файл.
     """
 
-    def __init__(self, file_path):
+    def __init__(self, file_path, lock_timeout=5.0):
         self.file_path = Path(file_path)
+        self.lock_timeout = lock_timeout
         self.warning = ""
+
+    # ---------- пути ----------
+    def _sibling(self, suffix):
+        return self.file_path.with_name(self.file_path.name + suffix)
 
     @property
     def backup_path(self):
-        return self.file_path.with_name(self.file_path.name + ".bak")
+        return self._sibling(".bak")
+
+    @property
+    def backup2_path(self):
+        return self._sibling(".bak2")
 
     @property
     def temp_path(self):
-        return self.file_path.with_name(self.file_path.name + ".tmp")
+        return self._sibling(".tmp")
 
+    @property
+    def lock_path(self):
+        return self._sibling(".lock")
+
+    # ---------- блокировка и контроль изменений ----------
+    def signature(self):
+        """Отпечаток файла (время изменения, размер) или None, если файла нет."""
+        try:
+            info = self.file_path.stat()
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    @contextmanager
+    def locked(self):
+        """Межпроцессная блокировка на время «прочитать — изменить — записать»."""
+        try:
+            self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise StorageError(f"Не удалось подготовить папку данных: {error}") from error
+        deadline = time.monotonic() + self.lock_timeout
+        while True:
+            try:
+                descriptor = os.open(
+                    self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                )
+                os.close(descriptor)
+                break
+            except FileExistsError:
+                self._break_stale_lock()
+                if time.monotonic() >= deadline:
+                    raise StorageError(
+                        "Файл данных занят другой копией программы. "
+                        "Повторите действие через несколько секунд."
+                    ) from None
+                time.sleep(0.05)
+            except OSError as error:
+                raise StorageError(f"Не удалось заблокировать файл данных: {error}") from error
+        try:
+            yield
+        finally:
+            try:
+                self.lock_path.unlink()
+            except OSError:
+                pass
+
+    def _break_stale_lock(self, max_age=30.0):
+        """Удаляет «зависшую» блокировку (программа завершилась аварийно)."""
+        try:
+            age = time.time() - self.lock_path.stat().st_mtime
+            if age > max_age:
+                self.lock_path.unlink()
+        except OSError:
+            pass
+
+    # ---------- чтение ----------
     @staticmethod
     def _read(path):
         """Читает JSON и проверяет структуру; при ошибке бросает ValueError."""
@@ -42,10 +111,11 @@ class JsonStorage:
             data = json.load(file)
         if not isinstance(data, dict):
             raise ValueError("корневой элемент должен быть объектом")
-        subjects = data.setdefault("subjects", [])
-        tasks = data.setdefault("tasks", [])
-        if not isinstance(subjects, list) or not isinstance(tasks, list):
-            raise ValueError("разделы subjects и tasks должны быть списками")
+        for key in ("subjects", "tasks", "trash"):
+            if not isinstance(data.setdefault(key, []), list):
+                raise ValueError(f"раздел {key} должен быть списком")
+        if not isinstance(data.setdefault("settings", {}), dict):
+            raise ValueError("раздел settings должен быть объектом")
         return data
 
     def load(self):
@@ -62,34 +132,50 @@ class JsonStorage:
         except ValueError as error:  # JSONDecodeError — подкласс ValueError
             return self._recover(str(error))
 
-    def preserve_copy(self, label="broken"):
-        """Сохраняет копию текущего файла данных; возвращает её путь."""
+    def preserve_copy(self, path=None, label="broken"):
+        """Сохраняет копию файла рядом с ним; возвращает путь копии или None."""
+        path = Path(path) if path else self.file_path
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        target = self.file_path.with_name(
-            f"{self.file_path.name}.{label}-{stamp}"
-        )
+        target = path.with_name(f"{path.name}.{label}-{stamp}")
         try:
-            shutil.copy2(self.file_path, target)
+            shutil.copy2(path, target)
         except OSError:
             return None
         return target
 
     def _recover(self, reason):
-        """Обрабатывает повреждённый файл: копия + восстановление из .bak."""
-        saved = self.preserve_copy()
-        note = f"Файл данных повреждён ({reason})."
+        """Основной файл повреждён: копия, затем .bak, затем .bak2."""
+        notes = [f"Файл данных повреждён ({reason})."]
+        saved = self.preserve_copy(self.file_path)
         if saved is not None:
-            note += f" Копия сохранена: {saved.name}."
-        if self.backup_path.exists():
+            notes.append(f"Копия сохранена: {saved.name}.")
+        for path, title in ((self.backup_path, "резервной копии"),
+                            (self.backup2_path, "резервной копии 2")):
+            if not path.exists():
+                continue
             try:
-                data = self._read(self.backup_path)
+                data = self._read(path)
             except (OSError, ValueError):
-                data = None
-            if data is not None:
-                self.warning = note + " Данные восстановлены из резервной копии."
-                return data
-        self.warning = note + " Резервной копии нет, начат пустой список."
-        return empty_data()
+                copy = self.preserve_copy(path)
+                name = f" Копия: {copy.name}." if copy else ""
+                notes.append(f"{path.name} тоже повреждён.{name}")
+                continue
+            notes.append(f"Данные восстановлены из {title} ({path.name}).")
+            self.warning = " ".join(notes)
+            self._write_repaired(data)
+            return data
+        notes.append("Резервных копий нет или они повреждены, начат пустой список.")
+        self.warning = " ".join(notes)
+        data = empty_data()
+        self._write_repaired(data)
+        return data
+
+    def _write_repaired(self, data):
+        """Записывает восстановленные данные в основной файл (если получится)."""
+        try:
+            self.save(data)
+        except StorageError:
+            pass
 
     def _is_valid(self, path):
         try:
@@ -98,15 +184,18 @@ class JsonStorage:
             return False
         return True
 
+    # ---------- запись ----------
     def save(self, data):
         """Записывает данные атомарно; при ошибке бросает StorageError."""
         try:
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.temp_path, "w", encoding="utf-8") as file:
-                json.dump(data, file, ensure_ascii=False, indent=2)
+                json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
                 file.flush()
                 os.fsync(file.fileno())
             if self.file_path.exists() and self._is_valid(self.file_path):
+                if self.backup_path.exists() and self._is_valid(self.backup_path):
+                    shutil.copy2(self.backup_path, self.backup2_path)
                 shutil.copy2(self.file_path, self.backup_path)
             os.replace(self.temp_path, self.file_path)
         except (OSError, TypeError, ValueError) as error:
@@ -115,6 +204,4 @@ class JsonStorage:
                     self.temp_path.unlink()
             except OSError:
                 pass
-            raise StorageError(
-                f"Не удалось сохранить данные: {error}"
-            ) from error
+            raise StorageError(f"Не удалось сохранить данные: {error}") from error
