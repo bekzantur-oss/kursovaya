@@ -1,6 +1,10 @@
 """Автоматизированные тесты логики планировщика (unittest)."""
+import csv
 import json
+import os
 import tempfile
+import threading
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -14,11 +18,12 @@ TODAY = date(2026, 11, 30)  # понедельник
 
 def make_task(title="Тестовое задание", subject="Python",
               due_date="2026-12-20", priority="Средний", hours=1.0,
-              description="Описание теста", completed=False):
+              description="Описание теста", completed=False,
+              start_date="", actual_hours=0.0):
     return StudyTask(
         task_id=0, title=title, subject=subject, description=description,
         due_date=due_date, priority=priority, estimated_hours=hours,
-        completed=completed,
+        completed=completed, start_date=start_date, actual_hours=actual_hours,
     )
 
 
@@ -321,6 +326,282 @@ class StorageTests(PlannerTestCase):
             planner.add_task(make_task())
         self.assertEqual(planner.tasks, [])  # состояние не изменилось
         self.assertEqual(len(self.new_planner().tasks), 0)
+
+
+class NanAndNumberTests(PlannerTestCase):
+    def test_nan_and_infinity_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(hours=bad):
+                with self.assertRaises(ValueError):
+                    make_task(hours=bad).validate()
+                with self.assertRaises(ValueError):
+                    self.planner.add_task(make_task(hours=bad))
+        self.assertEqual(self.planner.tasks, [])
+
+    def test_nan_in_actual_hours_rejected(self):
+        with self.assertRaises(ValueError):
+            make_task(actual_hours=float("nan")).validate()
+        with self.assertRaises(ValueError):
+            make_task(actual_hours=-1).validate()
+
+    def test_storage_refuses_to_write_nan(self):
+        with self.assertRaises(StorageError):
+            self.planner.storage.save({"subjects": [], "tasks": [],
+                                       "bad": float("nan")})
+
+    def test_nan_in_file_is_treated_as_corrupted_record(self):
+        data = {"subjects": [{"subject_id": 1, "name": "Python"}],
+                "tasks": [{"task_id": 1, "title": "NaN", "subject": "Python",
+                           "due_date": "2026-12-20",
+                           "estimated_hours": float("nan")}]}
+        path = Path(self.temp_dir.name) / "nan.json"
+        path.write_text(json.dumps(data), encoding="utf-8")  # пишет NaN
+        planner = StudyPlanner(JsonStorage(path), today_func=lambda: TODAY)
+        self.assertEqual(planner.tasks, [])
+        self.assertIn("некорректные записи", planner.load_warning)
+
+
+class DistributedWorkloadTests(PlannerTestCase):
+    def test_hours_spread_over_days(self):
+        self.planner.add_task(make_task(
+            "Курсовая", due_date="2026-12-09", hours=20,
+            start_date="2026-11-30"))
+        for day in (date(2026, 11, 30), date(2026, 12, 3), date(2026, 12, 9)):
+            self.assertAlmostEqual(self.planner.day_workload(day), 2.0)
+        self.assertEqual(self.planner.day_workload(date(2026, 12, 10)), 0)
+        self.assertEqual(self.planner.day_workload(date(2026, 11, 29)), 0)
+        self.assertAlmostEqual(self.planner.week_workload(TODAY), 14.0)
+
+    def test_without_start_date_all_hours_on_due_day(self):
+        self.planner.add_task(make_task(due_date="2026-12-02", hours=3))
+        self.assertEqual(self.planner.day_workload(date(2026, 12, 2)), 3)
+        self.assertEqual(self.planner.day_workload(date(2026, 12, 1)), 0)
+
+    def test_spent_time_reduces_workload(self):
+        self.planner.add_task(make_task(
+            due_date="2026-12-09", hours=20, actual_hours=10,
+            start_date="2026-11-30"))
+        self.assertAlmostEqual(self.planner.day_workload(TODAY), 1.0)
+
+    def test_completed_task_has_no_workload(self):
+        self.planner.add_task(make_task(
+            due_date="2026-12-09", hours=20, start_date="2026-11-30",
+            completed=True))
+        self.assertEqual(self.planner.day_workload(TODAY), 0)
+
+    def test_start_after_due_rejected(self):
+        with self.assertRaises(ValueError):
+            make_task(due_date="2026-12-01", start_date="2026-12-05").validate()
+
+    def test_month_summary_uses_distribution(self):
+        self.planner.add_task(make_task(
+            due_date="2026-12-04", hours=8, start_date="2026-12-01"))
+        summary = self.planner.month_summary(2026, 12)
+        self.assertEqual([d for d in summary if d <= 4], [1, 2, 3, 4])
+        self.assertAlmostEqual(summary[2]["hours"], 2.0)
+
+
+class DebtAndClockTests(PlannerTestCase):
+    def test_overdue_hours(self):
+        add = self.planner.add_task
+        add(make_task("Долг 1", due_date="2026-11-10", hours=3))
+        add(make_task("Долг 2", due_date="2026-11-20", hours=2, actual_hours=1))
+        add(make_task("Сегодня", due_date="2026-11-30", hours=5))
+        add(make_task("Сделано", due_date="2026-11-01", hours=7, completed=True))
+        self.assertEqual(self.planner.overdue_hours(), 4)
+        self.assertEqual(len(self.planner.overdue_tasks()), 2)
+
+    def test_status_and_reminders_follow_the_clock(self):
+        clock = [date(2026, 11, 30)]
+        planner = StudyPlanner(JsonStorage(self.file_path),
+                               today_func=lambda: clock[0])
+        task = planner.add_task(make_task(due_date="2026-12-01", hours=2))
+        self.assertEqual(planner.status_of(task), "В процессе")
+        self.assertEqual(len(planner.get_reminders()), 1)
+        self.assertEqual(planner.overdue_hours(), 0)
+        clock[0] = date(2026, 12, 2)  # прошли сутки, перезапуска не было
+        self.assertEqual(planner.status_of(task), "Просрочено")
+        self.assertEqual(planner.get_reminders(), [])
+        self.assertEqual(planner.overdue_hours(), 2)
+        self.assertEqual(planner.get_statistics()["overdue"], 1)
+
+
+class TwoInstancesTests(PlannerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.other = self.new_planner()
+
+    def test_changes_of_both_windows_are_kept(self):
+        self.planner.add_task(make_task("Из окна A"))
+        self.other.add_task(make_task("Из окна B"))  # окно B не знало про A
+        fresh = self.new_planner()
+        self.assertEqual(sorted(t.title for t in fresh.tasks),
+                         ["Из окна A", "Из окна B"])
+        self.assertEqual(len({t.task_id for t in fresh.tasks}), 2)
+
+    def test_stale_window_cannot_change_deleted_task(self):
+        task = self.planner.add_task(make_task())
+        self.other.reload_if_changed()
+        self.planner.delete_task(task.task_id)
+        with self.assertRaises(ValueError):
+            self.other.update_task(task.task_id, make_task("Поздно"))
+        self.assertEqual(self.new_planner().tasks, [])
+
+    def test_reload_if_changed(self):
+        self.other.reload_if_changed()
+        self.planner.add_task(make_task())
+        self.assertTrue(self.other.reload_if_changed())
+        self.assertEqual(len(self.other.tasks), 1)
+        self.assertFalse(self.other.reload_if_changed())
+
+    def test_parallel_adds_keep_unique_ids(self):
+        errors = []
+
+        def worker(planner, label):
+            try:
+                for i in range(10):
+                    planner.add_task(make_task(f"{label}{i}"))
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(self.planner, "A")),
+                   threading.Thread(target=worker, args=(self.other, "B"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        tasks = self.new_planner().tasks
+        self.assertEqual(len(tasks), 20)
+        self.assertEqual(len({t.task_id for t in tasks}), 20)
+
+    def test_busy_lock_gives_error_not_overwrite(self):
+        self.planner.storage.lock_timeout = 0.2
+        self.planner.storage.lock_path.write_text("busy")
+        with self.assertRaises(StorageError):
+            self.planner.add_task(make_task())
+        self.assertEqual(self.new_planner().tasks, [])
+
+    def test_stale_lock_is_removed(self):
+        lock = self.planner.storage.lock_path
+        lock.write_text("old")
+        old = time.time() - 120
+        os.utime(lock, (old, old))
+        self.planner.add_task(make_task())
+        self.assertEqual(len(self.new_planner().tasks), 1)
+
+
+class BackupRecoveryTests(PlannerTestCase):
+    def broken_copies(self):
+        return list(Path(self.temp_dir.name).glob("data.json*broken-*"))
+
+    def test_main_and_first_backup_corrupted(self):
+        for title in ("Первое", "Второе", "Третье"):
+            self.planner.add_task(make_task(title))
+        # .bak2 хранит состояние двух последних сохранений назад: одно задание
+        self.file_path.write_text("{ сломан", encoding="utf-8")
+        self.planner.storage.backup_path.write_text("тоже сломан", encoding="utf-8")
+        planner = self.new_planner()
+        self.assertIn("резервной копии 2", planner.load_warning)
+        self.assertEqual(len(planner.subjects), 2)
+        self.assertEqual([t.title for t in planner.tasks], ["Первое"])
+        self.assertEqual(len(self.broken_copies()), 2)
+        self.assertEqual(self.new_planner().load_warning, "")  # файл исправлен
+
+    def test_all_three_files_corrupted(self):
+        self.planner.add_task(make_task())
+        self.planner.add_task(make_task("Ещё"))
+        for path in (self.file_path, self.planner.storage.backup_path,
+                     self.planner.storage.backup2_path):
+            path.write_text("не JSON", encoding="utf-8")
+        planner = self.new_planner()
+        self.assertEqual((planner.subjects, planner.tasks), ([], []))
+        self.assertIn("пустой список", planner.load_warning)
+        self.assertEqual(len(self.broken_copies()), 3)
+        planner.add_subject("Python")  # программа продолжает работать
+        self.assertEqual(self.new_planner().subject_names(), ["Python"])
+
+
+class SubjectRenameTrashSettingsTests(PlannerTestCase):
+    def test_rename_subject_updates_tasks(self):
+        task = self.planner.add_task(make_task())
+        self.planner.rename_subject("Python", "Программирование")
+        self.assertIn("Программирование", self.planner.subject_names())
+        self.assertEqual(self.planner.get_task(task.task_id).subject,
+                         "Программирование")
+        self.assertEqual(self.new_planner().tasks[0].subject, "Программирование")
+
+    def test_rename_subject_errors(self):
+        with self.assertRaises(ValueError):
+            self.planner.rename_subject("Python", "математика")
+        with self.assertRaises(ValueError):
+            self.planner.rename_subject("Python", " ")
+        with self.assertRaises(ValueError):
+            self.planner.rename_subject("Нет такого", "Новый")
+        self.planner.rename_subject("Python", "PYTHON")  # смена регистра
+
+    def test_delete_goes_to_trash_and_restores(self):
+        task = self.planner.add_task(make_task("Удаляемое"))
+        self.planner.delete_task(task.task_id)
+        self.assertEqual(self.planner.tasks, [])
+        self.assertEqual(len(self.new_planner().trash), 1)
+        restored = self.planner.restore_task(task.task_id)
+        self.assertEqual(restored.title, "Удаляемое")
+        self.assertEqual(len(self.planner.tasks), 1)
+        self.assertEqual(self.planner.trash, [])
+
+    def test_ids_are_not_reused_after_delete(self):
+        first = self.planner.add_task(make_task("Первое"))
+        self.planner.delete_task(first.task_id)
+        second = self.planner.add_task(make_task("Второе"))
+        self.assertNotEqual(first.task_id, second.task_id)
+
+    def test_restore_needs_existing_subject(self):
+        task = self.planner.add_task(make_task(subject="Математика"))
+        self.planner.delete_task(task.task_id)
+        self.planner.delete_subject("Математика")
+        with self.assertRaises(ValueError):
+            self.planner.restore_task(task.task_id)
+        with self.assertRaises(ValueError):
+            self.planner.restore_task(999)
+
+    def test_purge_trash(self):
+        task = self.planner.add_task(make_task())
+        self.planner.delete_task(task.task_id)
+        self.planner.purge_trash()
+        self.assertEqual(self.new_planner().trash, [])
+
+    def test_daily_limit_setting(self):
+        self.assertEqual(self.planner.daily_limit, 6.0)
+        self.planner.set_daily_limit(4.5)
+        self.assertEqual(self.new_planner().daily_limit, 4.5)
+        for bad in (0, 25, float("nan"), "5"):
+            with self.subTest(limit=bad):
+                with self.assertRaises(ValueError):
+                    self.planner.set_daily_limit(bad)
+        self.assertEqual(self.planner.daily_limit, 4.5)
+
+    def test_subject_statistics(self):
+        self.planner.add_task(make_task(hours=3, actual_hours=1))
+        self.planner.add_task(make_task(hours=2, completed=True))
+        row = self.planner.subject_statistics()[0]
+        self.assertEqual((row["subject"], row["total"], row["percent"]),
+                         ("Python", 2, 50))
+        self.assertEqual(row["remaining_hours"], 2)
+
+    def test_export_csv(self):
+        self.planner.add_task(make_task("Экспорт; с точкой с запятой"))
+        path = Path(self.temp_dir.name) / "out.csv"
+        self.planner.export_csv(path)
+        self.assertTrue(path.read_bytes().startswith(b"\xef\xbb\xbf"))
+        with open(path, encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.reader(file, delimiter=";"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][1], "Экспорт; с точкой с запятой")
+
+    def test_export_csv_error(self):
+        with self.assertRaises(StorageError):
+            self.planner.export_csv(Path(self.temp_dir.name) / "нет" / "out.csv")
 
 
 if __name__ == "__main__":
