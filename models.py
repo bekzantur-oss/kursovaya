@@ -1,4 +1,5 @@
 """Модели данных: учебный предмет и учебное задание."""
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -7,6 +8,7 @@ PRIORITY_ORDER = {"Высокий": 0, "Средний": 1, "Низкий": 2}
 MIN_YEAR = 2020
 MAX_YEAR = 2100
 MAX_HOURS = 24.0
+MAX_ACTUAL_HOURS = 1000.0
 
 
 @dataclass
@@ -36,6 +38,8 @@ class StudyTask:
     priority: str = "Средний"
     estimated_hours: float = 1.0
     completed: bool = False
+    start_date: str = ""
+    actual_hours: float = 0.0
 
     def validate(self):
         """Проверяет корректность всех полей; при ошибке бросает ValueError."""
@@ -50,13 +54,33 @@ class StudyTask:
             )
         if self.priority not in PRIORITIES:
             raise ValueError("Некорректный приоритет.")
-        hours = self.estimated_hours
-        if isinstance(hours, bool) or not isinstance(hours, (int, float)):
-            raise ValueError("Время выполнения должно быть числом.")
+        hours = self._check_number(self.estimated_hours, "Время выполнения")
         if hours <= 0 or hours > MAX_HOURS:
             raise ValueError(
                 f"Время выполнения должно быть больше 0 и не более {MAX_HOURS:g} ч."
             )
+        spent = self._check_number(self.actual_hours, "Затраченное время")
+        if spent < 0 or spent > MAX_ACTUAL_HOURS:
+            raise ValueError(
+                f"Затраченное время должно быть от 0 до {MAX_ACTUAL_HOURS:g} ч."
+            )
+        if self.start_date:
+            start = self._parse_date(self.start_date)
+            if start > task_date:
+                raise ValueError("Дата начала работы не может быть позже срока.")
+            if start.year < MIN_YEAR:
+                raise ValueError(f"Год начала должен быть не раньше {MIN_YEAR}.")
+
+    @staticmethod
+    def _check_number(value, name):
+        """Проверяет, что значение — конечное число (не NaN и не бесконечность)."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} должно быть числом.")
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{name} должно быть конечным числом (не NaN и не бесконечность)."
+            )
+        return value
 
     @staticmethod
     def _parse_date(value):
@@ -71,6 +95,28 @@ class StudyTask:
         if parsed.isoformat() != value:
             raise ValueError(message)
         return parsed
+
+    def start_day(self):
+        """Первый день работы над заданием (если не задан — день срока)."""
+        if self.start_date:
+            return date.fromisoformat(self.start_date)
+        return self.due_day()
+
+    def window_days(self):
+        """Число дней, на которые распределяется время выполнения."""
+        return (self.due_day() - self.start_day()).days + 1
+
+    def remaining_hours(self):
+        """Сколько часов ещё осталось (оценка минус затраченное время)."""
+        return max(round(self.estimated_hours - self.actual_hours, 6), 0.0)
+
+    def share_per_day(self):
+        """Нагрузка задания на один день: остаток часов поровну по дням."""
+        return self.remaining_hours() / self.window_days()
+
+    def active_on(self, day):
+        """Попадает ли день в период работы над заданием."""
+        return self.start_day() <= day <= self.due_day()
 
     def due_day(self):
         """Возвращает срок выполнения как объект date."""
@@ -98,6 +144,8 @@ class StudyTask:
             "priority": self.priority,
             "estimated_hours": self.estimated_hours,
             "completed": self.completed,
+            "start_date": self.start_date,
+            "actual_hours": self.actual_hours,
         }
 
     @staticmethod
@@ -111,4 +159,6 @@ class StudyTask:
             priority=data.get("priority", "Средний"),
             estimated_hours=data.get("estimated_hours", 1.0),
             completed=data.get("completed", False),
+            start_date=data.get("start_date", ""),
+            actual_hours=data.get("actual_hours", 0.0),
         )
